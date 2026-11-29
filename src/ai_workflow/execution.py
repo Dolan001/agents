@@ -1302,7 +1302,11 @@ def _validate_semantic_artifacts(project: Path, phase: str, state: dict[str, Any
             validate_html_approval(project)
     if phase in {"frontend", "mobile", "desktop", "backend", "deployment"}:
         if phase in {"frontend", "mobile", "desktop"}:
-            validate_monorepo(project, workflow_root() / "config" / "target-monorepo.json")
+            validate_monorepo(
+                project,
+                workflow_root() / "config" / "target-monorepo.json",
+                create_test_directories=True,
+            )
         pack = _selected_pack(workflow_root(), phase, state["frameworks"])
         if pack is None:
             raise RuntimeError(f"selected framework pack is unavailable for {phase}")

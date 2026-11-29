@@ -3812,8 +3812,12 @@ def test_frontend_requires_separate_html_generation(
     nodes = json.loads(nodes_path.read_text())
     nodes["nodes"]["frontend/implement-frontend-slices/acc-001"]["cache_key"] = "stale"
     nodes_path.write_text(json.dumps(nodes))
+    missing_scaffold = [tmp_path / "tests/contract", tmp_path / "tests/e2e"]
+    for directory in missing_scaffold:
+        directory.rmdir()
     assert main(frontend) == 0
     assert not calls
+    assert all(directory.is_dir() for directory in missing_scaffold)
 
     approved = next((tmp_path / "HTML" / "approved").rglob("*.html"))
     approved.write_text(approved.read_text() + "<!-- design changed -->")

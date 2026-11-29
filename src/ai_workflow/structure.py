@@ -987,7 +987,9 @@ def validate_webscraping_evidence(project: Path, schema_path: Path, phase: str) 
     return evidence
 
 
-def validate_monorepo(project: Path, contract_path: Path) -> dict[str, Any]:
+def validate_monorepo(
+    project: Path, contract_path: Path, *, create_test_directories: bool = False
+) -> dict[str, Any]:
     contract = read_json(contract_path)
     if not isinstance(contract, dict):
         raise RuntimeError("target monorepo contract is missing")
@@ -995,6 +997,17 @@ def validate_monorepo(project: Path, contract_path: Path) -> dict[str, Any]:
     directories = contract.get("required_directories")
     if not isinstance(files, list) or not isinstance(directories, list):
         raise RuntimeError("target monorepo contract is invalid")
+    if create_test_directories:
+        # These containers may be empty after a checkout. Test contents and evidence
+        # still belong to their existing verification gates.
+        for relative in ("tests/contract", "tests/integration", "tests/e2e"):
+            if relative not in directories:
+                continue
+            target = project / relative
+            if target.is_symlink() or target.parent.is_symlink():
+                continue
+            if not target.exists() and (not target.parent.exists() or target.parent.is_dir()):
+                target.mkdir(parents=True, exist_ok=True)
     missing_files = [item for item in files if not (project / item).is_file()]
     missing_directories = [item for item in directories if not (project / item).is_dir()]
     report = {
