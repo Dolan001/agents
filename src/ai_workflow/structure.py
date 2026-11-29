@@ -372,19 +372,14 @@ def _named_module_instances(target: Path, contract: dict[str, Any]) -> list[Path
     ]
 
 
-def _prd_mentions_name(project: Path, name: str) -> bool:
-    prd = project / "PRD.md"
-    if not prd.is_file():
-        return True
-    words = re.findall(r"[a-z0-9]+", prd.read_text(encoding="utf-8").lower())
+def _document_mentions_name(document: str, name: str) -> bool:
     candidates = {name.lower().replace("_", "-").replace("-", " ")}
     tokens = candidates.copy()
     for candidate in candidates:
         parts = candidate.split()
         if parts and parts[-1].endswith("s") and len(parts[-1]) > 3:
             tokens.add(" ".join([*parts[:-1], parts[-1][:-1]]))
-    normalized = " ".join(words)
-    return any(re.search(rf"\b{re.escape(token)}\b", normalized) for token in tokens)
+    return any(re.search(rf"\b{re.escape(token)}\b", document) for token in tokens)
 
 
 def _module_organization_violations(
@@ -416,8 +411,17 @@ def _module_organization_violations(
         else r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
     )
     violations: list[dict[str, str]] = []
+    documents = [
+        path for directory in (project, project / "docs") for name in ("PRD.md", "TRD.md")
+        if (path := directory / name).is_file()
+    ]
+    specifications = [
+        " ".join(re.findall(r"[a-z0-9]+", path.read_text(encoding="utf-8").lower()))
+        for path in documents
+    ]
     for instance in instances:
         relative_instance = instance.relative_to(target).as_posix()
+        documented = any(_document_mentions_name(spec, instance.name) for spec in specifications)
         required_feature_paths = contract.get("required_feature_paths", [])
         if not isinstance(required_feature_paths, list) or not all(
             isinstance(item, str) and item for item in required_feature_paths
@@ -441,28 +445,28 @@ def _module_organization_violations(
             violations.append(
                 {"path": relative_instance, "rule": "module-name-style", "message": f"Use {style}."}
             )
-        if instance.name in ambiguous and not _prd_mentions_name(project, instance.name):
+        if instance.name in ambiguous and specifications and not documented:
             violations.append(
                 {
                     "path": relative_instance,
                     "rule": "ambiguous-module-name",
                     "message": (
-                        "Use a PRD term or a familiar capability name; generic architecture "
+                        "Use a documented product term or a familiar capability name; architecture "
                         "labels are not product modules."
                     ),
                 }
             )
         elif (
-            (project / "PRD.md").is_file()
+            specifications
             and instance.name not in fallbacks
-            and not _prd_mentions_name(project, instance.name)
+            and not documented
         ):
             violations.append(
                 {
                     "path": relative_instance,
                     "rule": "untraceable-module-name",
                     "message": (
-                        "Module names must be PRD-derived or an allowed familiar capability "
+                        "Module names must be documented in the PRD or TRD, or use a familiar "
                         "fallback."
                     ),
                 }
@@ -556,9 +560,9 @@ def _module_organization_violations(
     return violations
 
 
-def validate_structure(
-    project: Path, pack: Path, phase: str, contract_name: str = "project-structure.json"
-) -> dict[str, Any]:
+def _framework_scaffold(
+    project: Path, pack: Path, contract_name: str
+) -> tuple[dict[str, Any], Path, list[str], list[str]]:
     contract = read_json(pack / "rules" / contract_name)
     if not isinstance(contract, dict):
         raise RuntimeError(f"framework structure contract is missing: {pack}")
@@ -576,8 +580,23 @@ def validate_structure(
         raise RuntimeError(f"framework target escapes project: {target_value}")
     if not all(isinstance(item, str) for item in required_directories):
         raise RuntimeError("framework required directories are invalid")
-    directory_set = set(required_directories)
-    missing, wrong_type = _missing_or_wrong_type(target, required, directory_set)
+    missing, wrong_type = _missing_or_wrong_type(target, required, set(required_directories))
+    return contract, target, missing, wrong_type
+
+
+def validate_framework_scaffold(project: Path, pack: Path) -> None:
+    """Check unconditional framework paths before implementation adds feature requirements."""
+    _, _, missing, wrong_type = _framework_scaffold(project, pack, "project-structure.json")
+    if missing or wrong_type:
+        raise RuntimeError(
+            f"framework scaffold is incomplete: missing={missing}, wrong_type={wrong_type}"
+        )
+
+
+def validate_structure(
+    project: Path, pack: Path, phase: str, contract_name: str = "project-structure.json"
+) -> dict[str, Any]:
+    contract, target, missing, wrong_type = _framework_scaffold(project, pack, contract_name)
     ci_provider, ci_required = _deployment_ci_paths(project, contract)
     if ci_required:
         ci_missing, ci_wrong_type = _missing_or_wrong_type(target, ci_required, set())
@@ -671,8 +690,8 @@ def validate_structure(
     report = {
         "phase": phase,
         "framework": contract.get("framework"),
-        "target_root": target_value,
-        "required_paths": required,
+        "target_root": contract["target_root"],
+        "required_paths": contract["required_paths"],
         "ci_provider": ci_provider,
         "ci_required_paths": ci_required,
         "missing_paths": missing,

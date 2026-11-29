@@ -2651,6 +2651,8 @@ def _fake_agent(
     frameworks = json.loads((project / ".ai" / "state.json").read_text()).get("frameworks", {})
     if node == "prepare-client-foundation":
         app = project / "apps" / phase
+        if phase in {"frontend", "mobile"}:
+            _create_pack_structure(project, prompt)
         if phase != "desktop" or frameworks.get("desktop") == "pyside6":
             app.mkdir(parents=True, exist_ok=True)
         if phase == "frontend":
@@ -3767,13 +3769,19 @@ def test_frontend_requires_separate_html_generation(
         "- ACC-001 View account.\n"
     )
     calls = []
+    foundations = []
 
     def agent(
         project: Path, adapter: str, prompt: str, *, timeout_seconds: int | None = None,
     ) -> dict[str, object]:
         del timeout_seconds
         calls.append(re.search(r"Phase/node: ([a-z-]+)/", prompt).group(1))
-        return _fake_agent_with_html_checks(project, adapter, prompt)
+        result = _fake_agent_with_html_checks(project, adapter, prompt)
+        if "Phase/node: frontend/prepare-client-foundation" in prompt:
+            foundations.append(prompt)
+            if len(foundations) == 1:
+                (project / "apps/frontend/playwright.config.ts").unlink()
+        return result
 
     monkeypatch.setattr("ai_workflow.execution._run_adapter", agent)
     frontend = ["start-frontend", "--project", str(tmp_path), "--adapter", "codex-reviewed"]
@@ -3801,6 +3809,9 @@ def test_frontend_requires_separate_html_generation(
     calls.clear()
     assert main(frontend) == 0
     assert calls and set(calls) == {"frontend"}
+    assert len(foundations) == 2
+    assert "framework scaffold is incomplete" in foundations[1]
+    assert (tmp_path / "apps/frontend/playwright.config.ts").is_file()
 
     calls.clear()
     state = json.loads(state_path.read_text())
@@ -5127,6 +5138,17 @@ def test_structure_rejects_ambiguous_non_prd_feature_name(tmp_path: Path) -> Non
 
     with pytest.raises(RuntimeError, match="ambiguous-module-name"):
         validate_structure(tmp_path, pack, "frontend")
+
+
+def test_structure_accepts_feature_name_from_technical_specification(tmp_path: Path) -> None:
+    pack = Path(__file__).resolve().parents[1] / "reactjs"
+    _create_pack_structure(tmp_path, f"Selected framework pack: {pack}")
+    (tmp_path / "PRD.md").write_text("# Contacts\n\nMembers discover other people.\n")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/TRD.md").write_text("Frontend feature boundary: `member-directory`.\n")
+    feature = tmp_path / "apps/frontend/src/features/member-directory"
+    feature.mkdir(parents=True)
+    assert validate_structure(tmp_path, pack, "frontend")["valid"] is True
 
 
 def test_structure_accepts_familiar_feature_fallback_and_rejects_oversized_module(
