@@ -51,6 +51,7 @@ from .structure import (
     validate_client_integration_evidence,
     validate_database_evidence,
     validate_deployment_evidence,
+    validate_framework_scaffold,
     validate_monorepo,
     validate_rag_evidence,
     validate_realtime_evidence,
@@ -1230,6 +1231,17 @@ def _phase_requires_capability_evidence(project: Path, phase: str, terms: tuple[
     return any(mentions(json.dumps(task).lower(), term) for task in scoped for term in terms)
 
 
+def _client_scaffold_failure(project: Path, phase: str, state: dict[str, Any]) -> str | None:
+    pack = _selected_pack(workflow_root(), phase, state["frameworks"])
+    if pack is None:
+        return f"selected framework pack is unavailable for {phase}"
+    try:
+        validate_framework_scaffold(project, pack)
+    except RuntimeError as error:
+        return str(error)
+    return None
+
+
 def phase_checkpoint_current(
     project: Path,
     phase: str,
@@ -1244,6 +1256,10 @@ def phase_checkpoint_current(
         return False
     if phase == "design" and _design_phase_verification_current(project, nodes):
         return True
+    if phase in {"frontend", "mobile"} and _client_scaffold_failure(
+        project, phase, StateStore(project).load()
+    ):
+        return False
     if phase in {"backend", "frontend", "mobile", "desktop"} and _phase_verification_current(
         project, phase, nodes
     ):
@@ -2815,6 +2831,10 @@ def _prompt(
             "project commands in .ai/test-commands.json and write truthful foundation evidence. "
             "Cache only declared read-only static checks with complete inputs; never cache live "
             "API, browser, security, or device checks."
+            " Read the selected pack's rules/project-structure.json. Implement its "
+            "unconditional required files and directories during this task, including working "
+            "test configuration. When restoring an existing scaffold, preserve working "
+            "application code and tests. Feature-dependent paths belong to their feature tasks."
         )
         if phase == "frontend":
             role_boundary += (
@@ -3343,6 +3363,12 @@ def _execute_phase_unlocked(
     client_phase_verified = phase in {"frontend", "mobile", "desktop"} and (
         _phase_verification_current(project, phase, node_state)
     )
+    scaffold_failure = (
+        _client_scaffold_failure(project, phase, state)
+        if phase in {"frontend", "mobile"}
+        else None
+    )
+    client_phase_verified = client_phase_verified and scaffold_failure is None
     if verification_only:
         if phase != "backend":
             raise RuntimeError("verification-only execution is supported only for backend")
@@ -3407,6 +3433,9 @@ def _execute_phase_unlocked(
             continue
         if client_phase_verified:
             continue
+        checks_scaffold = (
+            phase in {"frontend", "mobile"} and node["id"] == "prepare-client-foundation"
+        )
         features = selected_features if node.get("fanout") else [None]
         for feature in features:
             feature_id = feature["feature_id"] if feature else "phase"
@@ -3444,6 +3473,7 @@ def _execute_phase_unlocked(
                 checkpoint.get("status") == "VERIFIED"
                 and checkpoint.get("cache_key") == cache_key
                 and _artifact_ok(output_path, node["verification"])
+                and not (checks_scaffold and scaffold_failure)
             ):
                 append_jsonl(project / ".ai/telemetry/checkpoints.jsonl", {
                     "at": utc_now(), "identity": identity, "reused": True,
@@ -3545,7 +3575,10 @@ def _execute_phase_unlocked(
             for attempt in range(maximum_retries + 2):
                 if attempt > maximum_retries and not owned_test_retry_granted:
                     break
-                retry_context = failure_reasons[-1] if failure_reasons else None
+                retry_context = (
+                    failure_reasons[-1] if failure_reasons
+                    else scaffold_failure if checks_scaffold and checkpoint else None
+                )
                 if (attempt or resume_repair) and needs_repair and isinstance(
                     node.get("repair"), dict
                 ):
@@ -3931,11 +3964,17 @@ def _execute_phase_unlocked(
                         break
                     needs_repair = not format_errors
                     continue
+                if checks_scaffold:
+                    scaffold_failure = _client_scaffold_failure(project, phase, state)
+                    if scaffold_failure:
+                        failure_reasons.append(scaffold_failure)
+                        continue
                 break
             if failure_reasons:
                 resolved = bool(
                     result.get("returncode") == 0
                     and _artifact_ok(output_path, node["verification"])
+                    and not (checks_scaffold and scaffold_failure)
                 )
                 workflow_repair_proposal: Path | None = None
                 recovery_limit = int(
@@ -4011,6 +4050,9 @@ def _execute_phase_unlocked(
                         result.get("returncode") == 0
                         and _artifact_ok(output_path, node["verification"])
                     )
+                    if resolved and checks_scaffold:
+                        scaffold_failure = _client_scaffold_failure(project, phase, state)
+                        resolved = scaffold_failure is None
                     if resolved:
                         nonretryable_class = None
                         break
