@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import socket
 import subprocess
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import urlopen
@@ -68,6 +70,71 @@ def _backend_service(port: int, frontend_url: str | None = None) -> dict[str, ob
     return {"ports": [f"127.0.0.1:{port}:8000"], "environment": environment}
 
 
+def _frontend_environment(project: Path, backend_port: int) -> dict[str, str]:
+    keys = {
+        "VITE_API_BASE_URL": "http",
+        "NEXT_PUBLIC_API_BASE_URL": "http",
+        "NEXT_PUBLIC_API_URL": "http",
+        "VITE_REALTIME_WS_URL": "ws",
+        "NEXT_PUBLIC_REALTIME_WS_URL": "ws",
+    }
+    aliases = {"VITE_REALTIME_URL": "ws", "NEXT_PUBLIC_REALTIME_URL": "ws"}
+    examples: dict[str, str] = {}
+    for path in (project / ".env.example", project / "apps/frontend/.env.example"):
+        if path.is_file():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                key, _, value = line.partition("=")
+                key = key.strip().removeprefix("export ").strip()
+                if key in keys or key in aliases:
+                    examples[key] = value.strip().strip("'\"")
+    # Preserve the project's endpoint paths while substituting the preview host and port.
+    keys.update({key: aliases[key] for key in aliases.keys() & examples.keys()})
+    return {
+        key: f"{scheme}://127.0.0.1:{backend_port}{urlsplit(examples.get(key, '')).path}"
+        for key, scheme in keys.items()
+    }
+
+
+def _verify_browser(url: str) -> None:
+    chrome = next(
+        (path for name in ("chromium", "chromium-browser", "google-chrome")
+         if (path := shutil.which(name))),
+        None,
+    )
+    if not chrome:
+        mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+        if mac_chrome.is_file():
+            chrome = str(mac_chrome)
+    if not chrome:
+        raise RuntimeError("local preview browser check requires Chrome or Chromium")
+    with TemporaryDirectory(prefix="workflow-preview-") as profile:
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed headless browser arguments
+                [
+                    chrome, "--headless", "--no-first-run", "--disable-background-networking",
+                    "--enable-logging=stderr", f"--user-data-dir={profile}", "--dump-dom",
+                    "--virtual-time-budget=5000", url,
+                ],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("local preview browser check timed out") from error
+    if result.returncode:
+        raise RuntimeError(f"local preview browser could not run: {result.stderr[-900:]}")
+    for line in result.stderr.splitlines():
+        if "CONSOLE" in line and "Uncaught " in line:
+            raise RuntimeError(f"local preview crashed in the browser: {line[-900:]}")
+    body = re.search(r"<body\b[^>]*>(.*?)</body>", result.stdout, re.I | re.S)
+    markup = body.group(1) if body else ""
+    if re.search(r"<vite-error-overlay\b", markup, re.I):
+        raise RuntimeError("local preview rendered a Vite error overlay")
+    markup = re.sub(r"<(script|style|template|noscript)\b[^>]*>.*?</\1\s*>", "", markup,
+                    flags=re.I | re.S)
+    markup = re.sub(r"<!--.*?-->", "", markup, flags=re.S)
+    if not re.sub(r"<[^>]*>|&nbsp;|\s+", "", markup):
+        raise RuntimeError("local preview rendered no page content in the browser")
+
+
 def start_backend_preview(project: Path) -> dict[str, object]:
     """Make the verified Compose backend reachable on a live localhost URL."""
     if not (project / "compose.yaml").is_file():
@@ -126,17 +193,15 @@ def start_local_preview(project: Path, framework: str) -> dict[str, object]:
 
     output = project / ".ai" / "local-preview.json"
     existing = read_json(output, {})
-    if isinstance(existing, dict) and all(
-        isinstance(existing.get(key), str)
-        and _responds(existing[key], accept_errors=key == "backend_url")
-        for key in ("url", "backend_url")
-    ):
-        return existing
+    previous_port = existing.get("frontend_port") if isinstance(existing, dict) else None
 
     internal_frontend = 3000 if framework == "nextjs" else 5173
     backend_preview = start_backend_preview(project)
     backend_port = int(backend_preview["port"])
-    frontend_port = _available_port(internal_frontend)
+    frontend_port = (
+        previous_port if isinstance(previous_port, int) and 0 < previous_port < 65536
+        else _available_port(internal_frontend)
+    )
     while frontend_port == backend_port:
         frontend_port = _available_port(0)
     backend_url = f"http://127.0.0.1:{backend_port}"
@@ -144,6 +209,20 @@ def start_local_preview(project: Path, framework: str) -> dict[str, object]:
     folder = project / ".ai" / "local-preview"
     folder.mkdir(parents=True, exist_ok=True)
     override = folder / "compose.yaml"
+    environment = _frontend_environment(project, backend_port)
+    if (
+        isinstance(existing, dict)
+        and existing.get("url") == url
+        and existing.get("backend_url") == backend_url
+        and existing.get("framework") == framework
+        and existing.get("browser_verified") is True
+        and read_json(override, {}).get("services", {}).get("frontend", {})
+        .get("environment") == environment
+        and _responds(url)
+        and _responds(backend_url, accept_errors=True)
+    ):
+        _verify_browser(url)
+        return existing
     dev_args = "--hostname 0.0.0.0" if framework == "nextjs" else "--host 0.0.0.0"
     # JSON is valid YAML, and prevents paths or commands from becoming shell text.
     services = {
@@ -155,13 +234,7 @@ def start_local_preview(project: Path, framework: str) -> dict[str, object]:
                 f"{project}:/workspace",
                 "workflow_preview_node_modules:/workspace/apps/frontend/node_modules",
             ],
-            "environment": {
-                "VITE_API_BASE_URL": backend_url,
-                "NEXT_PUBLIC_API_BASE_URL": backend_url,
-                "NEXT_PUBLIC_API_URL": backend_url,
-                "VITE_REALTIME_WS_URL": f"ws://127.0.0.1:{backend_port}",
-                "NEXT_PUBLIC_REALTIME_WS_URL": f"ws://127.0.0.1:{backend_port}",
-            },
+            "environment": environment,
             "command": [
                 "sh",
                 "-ec",
@@ -188,12 +261,14 @@ def start_local_preview(project: Path, framework: str) -> dict[str, object]:
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         if _responds(url) and _responds(backend_url, accept_errors=True):
+            _verify_browser(url)
             evidence: dict[str, object] = {
                 "url": url,
                 "backend_url": backend_url,
                 "frontend_port": frontend_port,
                 "backend_port": backend_port,
                 "framework": framework,
+                "browser_verified": True,
                 "compose_override": str(override.relative_to(project)),
             }
             write_json(output, evidence)

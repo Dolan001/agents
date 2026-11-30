@@ -419,8 +419,11 @@ $start-frontend --frontend <react|nextjs> [shared start flags]
 Builds the selected web frontend from approved HTML, runs pixel/semantic design synchronization and
 independent frontend verification. After the backend and frontend gates pass, the workflow starts
 both local services on available localhost ports and prints `local_preview.url` for browser review.
-The preview stays available through the project-scoped Docker Compose stack. A repeated command
-reuses a responding preview. This also happens during `start-build` after its frontend phase.
+The preview stays available through the project-scoped Docker Compose stack. Install Chrome or
+Chromium on the workflow host for the preview readiness check. The launcher preserves API and
+realtime endpoint paths declared in the project's `.env.example` files and launches a headless
+browser to confirm the page renders. A repeated command reuses the preview if its configuration
+matches and the browser check passes. This also happens during `start-build` after its frontend phase.
 An unchanged feature slice stays verified when the foundation's dependency audit is refreshed.
 If design capture is interrupted, the next attempt reuses complete images and metrics only after
 checking their pixels, approved HTML, and relevant source freshness; a source edit triggers fresh
