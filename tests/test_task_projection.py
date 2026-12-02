@@ -14,14 +14,16 @@ from ai_workflow.execution import (
     _leased_test_handoff,
     _recoverable_project_failure,
     _release_path_lease,
-    _repair_backend_test_matrix,
+    _repair_test_matrix,
     _run_backend_contract_repair,
     _run_final_project_recovery,
     _run_scoped_dependency_repair,
     _scope_repair_request,
     _scope_repair_requests,
+    execute_phase,
     resume_pending_backend_contract_repair,
 )
+from ai_workflow.model import StateStore
 from ai_workflow.task_projection import phase_tasks
 
 
@@ -470,9 +472,15 @@ def test_failed_backend_matrix_repairs_and_reruns_within_same_phase(
         encoding="utf-8",
     )
     calls: list[str] = []
+    repair_outputs: list[Path] = []
+
+    def prompt(project, phase, node, *args):
+        repair_outputs.append(project / node["required_output"])
+        return "repair prompt", {"task_id": "TASK-MATRIX-REPAIR"}
+
     monkeypatch.setattr(
         "ai_workflow.execution._prompt",
-        lambda *args: ("repair prompt", {"task_id": "TASK-MATRIX-REPAIR"}),
+        prompt,
     )
     monkeypatch.setattr("ai_workflow.execution._acquire_path_lease", lambda *args: None)
     monkeypatch.setattr("ai_workflow.execution._release_path_lease", lambda *args: None)
@@ -481,7 +489,7 @@ def test_failed_backend_matrix_repairs_and_reruns_within_same_phase(
 
     def repair_agent(*args: object) -> dict[str, object]:
         calls.append("repair")
-        output = tmp_path / ".ai/evidence/backend-test-matrix-repair-1.json"
+        output = repair_outputs[-1]
         output.parent.mkdir(parents=True)
         output.write_text(
             json.dumps(
@@ -500,8 +508,74 @@ def test_failed_backend_matrix_repairs_and_reruns_within_same_phase(
 
     monkeypatch.setattr("ai_workflow.execution._run_adapter", repair_agent)
     monkeypatch.setattr("ai_workflow.execution._run_deterministic", rerun)
-    _repair_backend_test_matrix(tmp_path, "codex", {})
+    _repair_test_matrix(tmp_path, "codex", {}, "backend")
     assert calls == ["repair", "matrix"]
+
+
+@pytest.mark.parametrize("changes_audit_command", [False, True])
+def test_start_testing_routes_failed_audit_to_leased_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changes_audit_command: bool,
+) -> None:
+    StateStore(tmp_path).create("demo", "new", "react", "fastapi", None, None, [])
+    audit = ["docker", "compose", "run", "--rm", "frontend-check", "npm", "audit",
+             "--audit-level=high"]
+    manifest = tmp_path / ".ai/test-commands.json"
+    manifest.write_text(json.dumps({"commands": {"frontend": [{"argv": audit}]}}))
+    report = tmp_path / "artifacts/tests/command-results.json"
+    report.parent.mkdir(parents=True)
+    lock = tmp_path / "apps/frontend/package-lock.json"
+    lock.parent.mkdir(parents=True)
+    lock.write_text('{"fixed":false}')
+    calls = []
+
+    def matrix(project, groups, *, require_fresh):
+        assert project == tmp_path and groups == ["frontend"] and require_fresh
+        assert json.loads(manifest.read_text())["commands"]["frontend"][0]["argv"] == audit
+        calls.append("matrix")
+        if not json.loads(lock.read_text())["fixed"]:
+            report.write_text(json.dumps({"passed": False, "results": [{
+                "group": "frontend", "index": 0, "argv": audit, "returncode": 1,
+                "stdout_tail": "npm audit report: High severity finding",
+            }]}))
+            raise RuntimeError("approved command failed: frontend[0]")
+        report.write_text('{"passed":true,"results":[]}')
+
+    def recovery(project, adapter, prompt):
+        calls.append("recovery")
+        leases = json.loads((project / ".ai/path-leases.json").read_text())["leases"]
+        assert len(leases) == 1 and leases[0]["agent"] == "recovery-agent"
+        assert "apps/frontend/package-lock.json" in leases[0]["paths"]
+        assert "apps/frontend/**" not in leases[0]["paths"]
+        assert "Never use npm audit fix --force" in prompt
+        lock.write_text('{"fixed":true}')
+        if changes_audit_command:
+            manifest.write_text('{"commands":{"frontend":[["true"]]}}')
+        output = next(
+            line.removeprefix("Required output: ") for line in prompt.splitlines()
+            if line.startswith("Required output: ")
+        )
+        (project / output).write_text(json.dumps({
+            "changed_files": ["apps/frontend/package-lock.json"],
+            "checks": [{"name": "focused audit", "status": "passed"}],
+        }))
+        return {"returncode": 0, "stdout_tail": "", "stderr_tail": ""}
+
+    monkeypatch.setattr("ai_workflow.execution._validate_project_test_commands", lambda *args: None)
+    monkeypatch.setattr("ai_workflow.execution.run_command_groups", matrix)
+    monkeypatch.setattr("ai_workflow.execution._run_adapter", recovery)
+    if changes_audit_command:
+        with pytest.raises(RuntimeError, match="changed the approved commands"):
+            execute_phase(tmp_path, "testing", "codex", [])
+        assert calls == ["matrix", "recovery"]
+        assert not json.loads(report.read_text())["passed"]
+        return
+    result = execute_phase(
+        tmp_path, "testing", "codex", [], stop_after_node="run-approved-test-matrix",
+    )
+    assert result["stopped_after_node"] == "run-approved-test-matrix"
+    assert calls == ["matrix", "recovery", "matrix"]
+    assert json.loads(report.read_text())["passed"]
+    assert json.loads((tmp_path / ".ai/path-leases.json").read_text())["leases"] == []
 
 
 @pytest.mark.parametrize("historical_failure", [False, True])

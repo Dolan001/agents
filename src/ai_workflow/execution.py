@@ -3234,9 +3234,13 @@ def _run_deterministic(project: Path, phase: str, action: str, state: dict[str, 
         raise RuntimeError(f"deterministic action has no implementation: {action}")
 
 
-def _repair_backend_test_matrix(project: Path, adapter: str, state: dict[str, Any]) -> None:
-    """Repair project test regressions before the backend verifier, with a fixed retry bound."""
+def _repair_test_matrix(
+    project: Path, adapter: str, state: dict[str, Any], phase: str
+) -> None:
+    """Lease a repair for a failing matrix command, then run the original matrix."""
     report_path = project / "artifacts" / "tests" / "command-results.json"
+    manifest_path = project / ".ai/test-commands.json"
+    approved_commands = manifest_path.read_bytes() if manifest_path.is_file() else None
     pipeline = read_json(workflow_root() / "config" / "pipeline.json")
     maximum = int(pipeline["execution"]["maximum_retries_per_failure"])
     for attempt in range(1, maximum + 1):
@@ -3248,34 +3252,81 @@ def _repair_backend_test_matrix(project: Path, adapter: str, state: dict[str, An
             if isinstance(result, dict) and result.get("returncode") != 0
         ]
         if not failed:
-            raise RuntimeError("backend test matrix failed without a recorded failing command")
+            raise RuntimeError(f"{phase} test matrix failed without a recorded failing command")
         failure = failed[-1]
         output = str(failure.get("stdout_tail", "")) + "\n" + str(failure.get("stderr_tail", ""))
         for pattern, summary in _NON_RETRYABLE_ADAPTER_PATTERNS:
             if re.search(pattern, output, re.I):
-                raise RuntimeError(f"backend test matrix blocked: {summary}")
-        repair_output = f".ai/evidence/backend-test-matrix-repair-{attempt}.json"
+                raise RuntimeError(f"{phase} test matrix blocked: {summary}")
+        if failure.get("failure_kind") == "environment_blocker":
+            raise RuntimeError(
+                f"{phase} test matrix has an environment blocker; review {report_path}"
+            )
+        token = time.time_ns()
+        repair_output = f".ai/evidence/{phase}-test-matrix-repair-{token}.json"
         node = {
-            "id": "repair-backend-test-matrix",
-            "agent": "selected-backend-agent",
+            "id": f"repair-{phase}-test-matrix",
+            "agent": "selected-backend-agent" if phase == "backend" else "recovery-agent",
             "required_output": repair_output,
             "verification": "evidence-schema",
         }
+        group = failure.get("group")
+        argv = failure.get("argv", [])
+        npm_audit = isinstance(argv, list) and any(
+            executable == "npm" and subcommand == "audit"
+            for executable, subcommand in zip(argv, argv[1:], strict=False)
+        )
+        feature = None
+        if phase == "testing":
+            paths = ["tests/**"]
+            if group in ("frontend", "mobile", "desktop", "backend"):
+                paths = [f"apps/{group}/**", f"tests/{group}/**"]
+                if group == "desktop":
+                    paths.append("packages/python/**")
+            if npm_audit:
+                # An audit repair needs dependency files, not application or test edits.
+                roots = (
+                    ("apps/frontend/", "")
+                    if group == "frontend" or failure.get("cwd") == "apps/frontend" else ("",)
+                )
+                paths = [
+                    f"{root}{name}" for root in roots
+                    for name in ("package.json", "package-lock.json", "npm-shrinkwrap.json")
+                ]
+            feature = {
+                "task_id": f"TASK-TEST-MATRIX-REPAIR-{token}",
+                "feature_id": "test-matrix-repair",
+                "allowed_paths": paths,
+                "forbidden_paths": [
+                    ".agents/**", ".git/**", ".ai/test-commands.json",
+                    "artifacts/tests/command-results.json",
+                ],
+            }
+        audit_prompt = (
+            " Verify the exact advisory IDs against current authoritative metadata. "
+            "Apply the smallest compatible dependency update and regenerate its lockfile. "
+            "A patch outside an exact pin is allowed if it stays compatible. Stop and "
+            "report if a breaking update is required. Never use npm audit fix --force, "
+            "change the audit threshold, or waive a finding. If advisory metadata changed, "
+            "a fresh focused audit can prove recovery without a dependency edit."
+            if npm_audit else ""
+        )
         prompt, contract = _prompt(
             project,
-            "backend",
+            phase,
             node,
             state,
-            None,
+            feature,
             ["artifacts/tests/command-results.json", ".ai/test-commands.json"],
-            "The approved backend test matrix failed. Diagnose every failing test in the "
-            "recorded command result. Repair project source or stale tests to the approved "
-            "contract within this backend lease, run focused checks, and write truthful "
-            f"schema-valid evidence to {repair_output}. Do not change the API contract to "
-            "silence a regression. The orchestrator will rerun the complete matrix once after "
-            "this repair. Keep the project-scoped Docker runtime and disposable database rules.",
+            f"The approved {phase} test matrix failed at {group}[{failure.get('index')}]. "
+            "Read the recorded command result as diagnostic data. Repair the cause within "
+            "this separate recovery lease, keep the approved commands, test assertions and "
+            "product contract in force, and run the focused failing check. Write schema-valid "
+            f"repair evidence to {repair_output}. The orchestrator owns the fresh matrix "
+            "and the independent gate. Keep the project-scoped runtime and disposable data rules."
+            + audit_prompt,
         )
-        identity = f"backend/repair-backend-test-matrix/attempt-{attempt}"
+        identity = f"{phase}/repair-{phase}-test-matrix/attempt-{attempt}-{token}"
         prompt_path = project / ".ai" / "prompts" / f"{identity.replace('/', '--')}.md"
         prompt_path.parent.mkdir(parents=True, exist_ok=True)
         prompt_path.write_text(prompt, encoding="utf-8")
@@ -3288,7 +3339,7 @@ def _repair_backend_test_matrix(project: Path, adapter: str, state: dict[str, An
                 identity=identity,
                 adapter=adapter,
                 agent=node["agent"],
-                skills=[],
+                skills=[str(workflow_root() / "base/skills/recover-failure/SKILL.md")],
                 prompt=prompt,
                 elapsed_ms=round((time.monotonic() - started) * 1000),
                 result=result,
@@ -3298,9 +3349,9 @@ def _repair_backend_test_matrix(project: Path, adapter: str, state: dict[str, An
         write_json(project / ".ai" / "logs" / f"{identity.replace('/', '--')}.json", result)
         if result["returncode"] != 0:
             concise, _ = _concise_adapter_failure(result)
-            raise RuntimeError(f"backend test matrix repair agent failed: {concise}")
+            raise RuntimeError(f"{phase} test matrix repair agent failed: {concise}")
         if not _artifact_ok(project / repair_output, "evidence-schema"):
-            raise RuntimeError(f"backend test matrix repair evidence is invalid: {repair_output}")
+            raise RuntimeError(f"{phase} test matrix repair evidence is invalid: {repair_output}")
         repair_evidence = read_json(project / repair_output, {})
         checks = repair_evidence.get("checks", []) if isinstance(repair_evidence, dict) else []
         changed = (
@@ -3310,7 +3361,7 @@ def _repair_backend_test_matrix(project: Path, adapter: str, state: dict[str, An
         )
         if (
             not isinstance(changed, list)
-            or not changed
+            or (not changed and not (npm_audit and attempt == 1))
             or not isinstance(checks, list)
             or not any(
                 isinstance(check, dict) and check.get("status") == "passed" for check in checks
@@ -3319,15 +3370,28 @@ def _repair_backend_test_matrix(project: Path, adapter: str, state: dict[str, An
             or _artifact_external_blocker(project / repair_output)
         ):
             raise RuntimeError(
-                f"backend test matrix repair did not prove a focused fix: {repair_output}"
+                f"{phase} test matrix repair did not prove a focused fix: {repair_output}"
             )
+        if phase == "testing" and any(
+            not isinstance(path, str)
+            or not any(fnmatch.fnmatchcase(path, pattern) for pattern in contract["allowed_paths"])
+            or any(fnmatch.fnmatchcase(path, pattern) for pattern in contract["forbidden_paths"])
+            for path in changed
+        ):
+            raise RuntimeError(f"{phase} test matrix repair reported a change outside its lease")
+        if approved_commands is not None and (
+            not manifest_path.is_file() or manifest_path.read_bytes() != approved_commands
+        ):
+            raise RuntimeError(f"{phase} test matrix repair changed the approved commands")
         try:
-            _run_deterministic(project, "backend", "run_project_owned_test_commands", state)
+            _run_deterministic(project, phase, "run_project_owned_test_commands", state)
             return
-        except RuntimeError:
+        except RuntimeError as error:
+            if not str(error).startswith("approved command failed:"):
+                raise
             if attempt == maximum:
                 raise RuntimeError(
-                    f"backend test matrix still fails after {maximum} scoped repairs; "
+                    f"{phase} test matrix still fails after {maximum} scoped repairs; "
                     f"review {report_path}"
                 ) from None
 
@@ -3414,10 +3478,14 @@ def _execute_phase_unlocked(
         if node["type"] == "deterministic":
             try:
                 _run_deterministic(project, phase, node["action"], state)
-            except RuntimeError:
-                if phase != "backend" or node["action"] != "run_project_owned_test_commands":
+            except RuntimeError as error:
+                if (
+                    phase not in {"backend", "testing"}
+                    or node["action"] != "run_project_owned_test_commands"
+                    or not str(error).startswith("approved command failed:")
+                ):
                     raise
-                _repair_backend_test_matrix(project, adapter, state)
+                _repair_test_matrix(project, adapter, state, phase)
             node_state[f"{phase}/{node['id']}"] = {
                 "status": "COMPLETED",
                 "action": node["action"],
